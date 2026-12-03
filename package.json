@@ -1,0 +1,8 @@
+{
+  "name": "hetmerp",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=18" },
+  "scripts": { "test": "node test/run.js" },
+  "dependencies": { "mongodb": "^6.10.0" }
+}

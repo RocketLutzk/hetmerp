@@ -185,6 +185,7 @@ a.btn{display:inline-flex;align-items:center;text-decoration:none}
  .who{gap:6px}.who #whoami{display:none}.lbl{display:none}.ico{margin-right:0}.who .btn{min-height:40px;padding:4px 10px}
  .daynav{width:100%;display:grid;grid-template-columns:auto minmax(0,1fr) auto auto}.daynav input{width:100%!important}
  .tabs button{padding:10px 12px}.band{padding:18px 12px}.tv-c{grid-template-columns:minmax(0,1fr)}}
+.linkb{background:none;border:0;padding:0;color:inherit;text-decoration:underline;cursor:pointer;font:inherit}
 .accg{border-top:2px solid var(--ink);margin-top:18px;padding-top:10px}.accg h3{margin-bottom:4px}.accg .ck{margin:6px 0}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 /* modal */
@@ -264,7 +265,7 @@ const normS=d=>{const s=JSON.parse(JSON.stringify(DEF));if(!d)return s;
 
 let db=null,mode='wait',usersReady=false,slow=false;
 let users={},settings=normS(null),bookings=[],demo=[];
-let mod=null,me=ls.get('yard.me'),day=today(),tab=null,unB=null,openId=null,fm=null,q='',built=null,whSel={};
+let mod=null,me=null,day=today(),tab=null,unB=null,openId=null,fm=null,q='',built=null,whSel={};
 let drv={},blocks=[],assets=null,tasks=[],notes=[],audit=[],week=[],unN=null,unA=null,unW=null,subFor=null,weekFor=null,showNotes=false,dNotes=[],dAudit=[];
 const role=()=>users[me]?.role;
 /* доступи: модулі, розділи Двору, дії. Типові — за роллю, адмін може змінити для кожного */
@@ -295,7 +296,7 @@ const uName=id=>users[id]?.name||fmtPhone(id)||'—';
 const late=b=>b.status==='planned'&&b.date===today()&&nowMin()>b.start+15;
 
 function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('on');clearTimeout(toast.h);toast.h=setTimeout(()=>t.classList.remove('on'),3200)}
-async function run(fn,ok){try{await fn();if(ok)toast(ok);return true}catch(e){toast(e&&e.code==='invalid_argument'?'Немає права запису. Попросіть власника дати доступ «Contributor».':e&&e.code==='quota_exceeded'?'Сховище заповнене — видаліть старі записи.':'Не вдалося зберегти. Спробуйте ще раз.');return false}}
+async function run(fn,ok){try{await fn();if(ok)toast(ok);return true}catch(e){toast(e&&e.server?e.message:e&&e.code==='invalid_argument'?'Немає права запису. Попросіть власника дати доступ «Contributor».':e&&e.code==='quota_exceeded'?'Сховище заповнене — видаліть старі записи.':'Не вдалося зберегти. Спробуйте ще раз.');return false}}
 
 /* ---------- сховище ---------- */
 const W={
@@ -353,19 +354,65 @@ function startDemo(){
  blocks=[{id:'kd1',gate:'all',daily:true,date:'',start:780,end:810,reason:'Обідня перерва'}];
  loadDemo();
 }
-async function boot(){
- let d=null;
- try{if(window.claude&&claude.use)d=await Promise.race([claude.use('db'),new Promise(r=>setTimeout(()=>r(null),10000))])}catch(e){}
- if(!d){startDemo();return}
- db=d;mode='db';
- const timer=setTimeout(()=>{if(!usersReady){slow=true;refresh()}},10000);
- db.collection('users').onSnapshot(s=>{clearTimeout(timer);users={};s.docs.forEach(x=>users[x.id]=x.data());usersReady=true;slow=false;refresh()},()=>{clearTimeout(timer);slow=true;refresh()});
- db.collection('drivers').onSnapshot(s=>{drv={};s.docs.forEach(x=>drv[x.id]=x.data())},()=>{});
- db.collection('blocks').onSnapshot(s=>{blocks=s.docs.map(x=>({id:x.id,...x.data()}));refresh();drawBlk()},()=>{});
- try{claude.use('assets').then(a=>{assets=a||null},()=>{})}catch(e){}
- db.collection('tasks').onSnapshot(s=>{tasks=s.docs.map(x=>({id:x.id,...x.data()}));refresh()},()=>{});
- db.doc('config/settings').onSnapshot(s=>{settings=normS(s.exists?s.data():null);refresh()},()=>{});
+/* ---------- зв'язок із сервером (Vercel + MongoDB) ---------- */
+async function api(url,b,method){
+ const r=await fetch(url,{method:method||(b?'POST':'GET'),headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):undefined,credentials:'same-origin'});
+ let j=null;try{j=await r.json()}catch(e){}
+ if(!r.ok||!j){const e=new Error(j?.error||('HTTP '+r.status));e.status=r.status;e.server=!!j?.error;e.code=r.status===403?'denied':'unavailable';throw e}
+ return j;
+}
+/* оболонка з тим самим інтерфейсом, що й база Claude: collection/doc/where/onSnapshot/set/update/delete */
+function mkDb(){
+ const subs=new Map();let sid=0,timer=null,busyP=false,again=false,stopped=false;
+ const snapQ=docs=>({docs:docs.map(d=>({id:d.id,exists:true,data:()=>d.data,metadata:{fromCache:false}})),size:docs.length,empty:!docs.length,metadata:{fromCache:false,hasPendingWrites:false},docChanges:()=>[]});
+ const snapD=(id,docs)=>{const d=docs[0];return {id,exists:!!d,data:()=>d?d.data:undefined,metadata:{fromCache:false,hasPendingWrites:false}}};
+ async function poll(){
+  if(stopped)return;if(busyP){again=true;return}busyP=true;
+  const list=[...subs.values()];
+  if(list.length){try{const r=await api('/api/sync',{queries:list.map(x=>x.q)});
+    r.results.forEach((res,i)=>{const x=list[i],k=JSON.stringify(res.docs);if(k!==x.last){x.last=k;try{x.next(x.q.id?snapD(x.q.id,res.docs):snapQ(res.docs))}catch(e){console.error(e)}}});netOk(true)}
+   catch(e){if(e.status===401)onUnauth();else netOk(false)}}
+  busyP=false;if(again){again=false;poll()}
+ }
+ const loop=()=>{clearTimeout(timer);if(stopped)return;timer=setTimeout(async()=>{await poll();loop()},document.hidden?60000:12000)};
+ const soon=()=>{clearTimeout(timer);timer=setTimeout(async()=>{await poll();loop()},120)};
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden)soon()});
+ const write=async(op,path,data)=>{await api('/api/write',{op,path,data});soon()};
+ const docRef=path=>{const id=path.split('/')[1];return {id,path,
+  get:async()=>snapD(id,(await api('/api/sync',{queries:[{c:path.split('/')[0],id}]})).results[0].docs),
+  set:d=>write('set',path,d),update:d=>write('update',path,d),delete:()=>write('delete',path),
+  onSnapshot:(next,err)=>{const k=++sid;subs.set(k,{q:{c:path.split('/')[0],id},next,err,last:null});soon();return ()=>subs.delete(k)}}};
+ const query=q=>({
+  where:(f,op,v)=>query({...q,where:[...(q.where||[]),[f,op,v]]}),
+  orderBy:(f,dir)=>query({...q,orderBy:[f,dir||'asc']}),
+  limit:n=>query({...q,limit:n}),
+  get:async()=>snapQ((await api('/api/sync',{queries:[q]})).results[0].docs),
+  onSnapshot:(next,err)=>{const k=++sid;subs.set(k,{q,next,err,last:null});soon();return ()=>subs.delete(k)}});
+ return {doc:docRef,collection:c=>({...query({c}),path:c,doc:id=>docRef(c+'/'+(id||uid()+uid())),add:async d=>{const r=docRef(c+'/'+uid()+uid());await r.set(d);return r}}),
+  stop:()=>{stopped=true;clearTimeout(timer);subs.clear()},refresh:soon};
+}
+let netBad=false;function netOk(ok){if(netBad===!ok)return;netBad=!ok;const b=$('#banner');if(b&&mode==='db')b.innerHTML=netBad?'<div class="banner">Немає зв’язку із сервером — дані можуть бути застарілими. Повторюю спробу…</div>':''}
+function onUnauth(){if(!me)return;stopData();me=null;users={};usersReady=true;built=null;closeModal();refresh();toast('Сесія завершилась — увійдіть знову')}
+let firstRun=false;
+function stopData(){if(db&&db.stop)db.stop();db=null;unB=unN=unA=unW=null;subFor=null;weekFor=null;tasks=[];notes=[];audit=[];bookings=[];drv={};blocks=[];usersReady=false}
+function startData(){
+ db=mkDb();
+ assets={upload:(f,o)=>new Promise((ok,no)=>{const rd=new FileReader();rd.onload=()=>api('/api/file',{name:f.name,type:o?.type||f.type,data:String(rd.result).split(',')[1]}).then(ok,no);rd.onerror=()=>no(new Error('read'));rd.readAsDataURL(f)}),
+  delete:id=>api('/api/file?id='+encodeURIComponent(id),null,'DELETE')};
+ db.collection('users').onSnapshot(s=>{users={};s.docs.forEach(x=>users[x.id]=x.data());usersReady=true;slow=false;refresh()});
+ db.collection('drivers').onSnapshot(s=>{drv={};s.docs.forEach(x=>drv[x.id]=x.data())});
+ db.collection('blocks').onSnapshot(s=>{blocks=s.docs.map(x=>({id:x.id,...x.data()}));refresh();drawBlk()});
+ db.collection('tasks').onSnapshot(s=>{tasks=s.docs.map(x=>({id:x.id,...x.data()}));refresh()});
+ db.doc('config/settings').onSnapshot(s=>{settings=normS(s.exists?s.data():null);refresh()});
  subB();
+}
+async function boot(){
+ let r=null;
+ try{r=await api('/api/me')}catch(e){}
+ if(!r){startDemo();return}
+ mode='db';firstRun=!!r.empty;
+ if(r.user){me=r.user.id;users={[me]:r.user};startData()}else{me=null;usersReady=true}
+ refresh();
 }
 
 /* ---------- слоти ---------- */
@@ -389,15 +436,16 @@ const exIds=()=>fm?.editId?[fm.editId,...followers().list.map(b=>b.id)]:[];
 /* ---------- вхід ---------- */
 function ivtHTML(){return `<div class="r hd"><span>Тип авто</span><span class="num">Завант.</span><span class="num">Розвант.</span></div>`+Object.keys(T).map(t=>`<div class="r"><span><b class="wide">${T[t]}</b></span><b class="t num">${settings.intervals[t].load}<small class="muted"> хв</small></b><b class="t num">${settings.intervals[t].unload}<small class="muted"> хв</small></b></div>`).join('')}
 function renderLogin(){
- const first=usersReady&&!Object.keys(users).length;
+ const first=mode==='db'?firstRun:usersReady&&!Object.keys(users).length;
  if(built!=='login'){built='login';
   $('#app').innerHTML=`<div class="lg-top"><button class="btn ghost sm" data-thm></button></div>
   <main class="lg"><div class="lg-box">
    <div class="lg-mark">Hetman<span>.</span><em class="erp">ERP</em></div>
    <h1 class="lg-hi">Вас вітає Hetman</h1>
    <form id="lf" novalidate><label for="ph" class="sr">Номер телефону</label><input id="ph" class="phone" inputmode="tel" autocomplete="tel" placeholder="+380 __ ___ __ __" value="+380 " aria-label="Номер телефону">
+   <label for="pin" class="sr">PIN-код</label><input id="pin" class="phone" type="password" inputmode="numeric" autocomplete="current-password" maxlength="6" placeholder="PIN-код" aria-label="PIN-код">
    <div id="nmw" hidden><label for="nm">Ваше ім’я та прізвище</label><input id="nm" autocomplete="name"></div>
-   <p id="first" class="small" hidden>Користувачів ще немає: цей номер стане <b>керівником</b> і зможе додати інших.</p>
+   <p id="first" class="small" hidden>Користувачів ще немає: цей номер стане <b>головним адміном</b>, а введений PIN — його паролем.</p>
    <button class="btn red" id="lb">Увійти</button><div class="err" id="lerr"></div><p class="small muted" id="lstat"></p></form>
   </div></main><div id="banner"></div>`;
  }
@@ -408,13 +456,13 @@ function renderLogin(){
 }
 function doLogin(e){
  e.preventDefault();
- const id=normPhone($('#ph').value),err=$('#lerr');
+ const id=normPhone($('#ph').value),pin=$('#pin').value.trim(),err=$('#lerr');
  if(!id){err.textContent='Введіть номер у форматі +380 XX XXX XX XX';return}
- if(!usersReady)return;
- if(!Object.keys(users).length){const n=$('#nm').value.trim();if(!n){err.textContent='Вкажіть ім’я';return}
-  run(()=>W.setU(id,{name:n,role:'prodhead',createdAt:Date.now()})).then(ok=>{if(ok){me=id;ls.set('yard.me',id);refresh()}});return}
- if(!users[id]){err.textContent='Номер не зареєстровано. Зверніться до керівника виробництва.';return}
- me=id;ls.set('yard.me',id);tab=null;refresh();
+ if(!/^\d{4,6}$/.test(pin)){err.textContent='Введіть PIN — від 4 до 6 цифр';return}
+ if(mode==='demo'){if(!users[id]){err.textContent='Номер не зареєстровано.';return}me=id;ls.set('yard.me',id);tab=null;refresh();return}
+ if(mode!=='db')return;
+ const lb=$('#lb');lb.disabled=true;err.textContent='';
+ api('/api/login',{phone:id,pin,name:$('#nm').value.trim()}).then(r=>{me=r.user.id;users={[me]:r.user};firstRun=false;tab=null;mod=null;startData();refresh()},x=>{err.textContent=x.message||'Не вдалося увійти';lb.disabled=false});
 }
 
 /* ---------- головне меню модулів ---------- */
@@ -464,7 +512,7 @@ function renderHub(){
  $('#bell').innerHTML=`<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 20a2 2 0 0 0 4 0"/></svg><span class="lbl">Сповіщення</span>${un?` <span class="cnt">${un}</span>`:''}`;$('#bell').setAttribute('aria-label','Сповіщення'+(un?': '+un:''));
  $('#whoami').innerHTML=`<b>${esc(uName(me))}</b> <span class="pill">${esc(ROLE[role()]||'')}</span>`;
  $('#banner').innerHTML=mode==='demo'?'<div class="banner">Демо-режим: дані живуть лише в цій вкладці.</div>':'';
- $('#hub').innerHTML=`<h1>${hello()}, ${esc(fn)}</h1><p class="muted" style="margin:8px 0 28px">${esc(fmtDay(today()))} · оберіть модуль</p>
+ $('#hub').innerHTML=`<h1>${hello()}, ${esc(fn)}</h1><p class="muted" style="margin:8px 0 28px">${esc(fmtDay(today()))} · оберіть модуль${mode==='db'?' · <button class="linkb" data-mypin>Змінити мій PIN</button>':''}</p>
  <div class="mods">${work.map(card).join('')||'<p class="empty">Вам ще не відкрили жодного модуля. Зверніться до адміністратора.</p>'}</div>
  ${adm.length?`<h2 class="sec" style="margin-top:36px">Адміністрування</h2><div class="mods">${adm.map(card).join('')}</div>`:''}`;
  if(unp||showM){}else if(showNotes)renderNotes();else if(openT)renderTask();else if(openId)renderModal();
@@ -725,8 +773,8 @@ function readSet(){
 function usersB(){
  if(!can('admin'))return $('#view').innerHTML='<p class="empty">Немає доступу.</p>';
  $('#view').innerHTML=`<div class="head"><h1>Користувачі та доступи</h1></div><div class="ugrid"><div id="ul" class="scroll"></div>
- <form id="uf" class="fields" novalidate style="align-content:start"><h2>Додати користувача</h2><div><label for="up">Телефон</label><input id="up" inputmode="tel" value="+380 "></div><div class="grid2" style="gap:12px"><div><label for="un">Ім’я</label><input id="un" autocomplete="given-name" placeholder="Олена"></div><div><label for="ul2">Прізвище</label><input id="ul2" autocomplete="family-name" placeholder="Коваль"></div></div><div><label for="ur">Роль</label><select id="ur">${Object.keys(ROLE).filter(r=>r!=='sa'||role()==='sa').map(r=>`<option value="${r}">${ROLE[r]}</option>`).join('')}</select></div><button class="btn red">Додати</button><div class="err" id="uerr"></div>
- <p class="small muted">Вхід — лише за номером, без SMS. Доступ мають тільки ті номери, що є в цьому списку.</p></form></div>`;
+ <form id="uf" class="fields" novalidate style="align-content:start"><h2>Додати користувача</h2><div><label for="up">Телефон</label><input id="up" inputmode="tel" value="+380 "></div><div class="grid2" style="gap:12px"><div><label for="un">Ім’я</label><input id="un" autocomplete="given-name" placeholder="Олена"></div><div><label for="ul2">Прізвище</label><input id="ul2" autocomplete="family-name" placeholder="Коваль"></div></div><div><label for="upin">PIN для входу</label><input id="upin" inputmode="numeric" maxlength="6" placeholder="4–6 цифр" autocomplete="off"></div><div><label for="ur">Роль</label><select id="ur">${Object.keys(ROLE).filter(r=>r!=='sa'||role()==='sa').map(r=>`<option value="${r}">${ROLE[r]}</option>`).join('')}</select></div><button class="btn red">Додати</button><div class="err" id="uerr"></div>
+ <p class="small muted">Вхід — номер телефону і PIN. Передайте PIN працівнику особисто; змінити його можна у «Налаштувати доступ», а сам працівник — у головному меню.</p></form></div>`;
 }
 function usersU(){
  if(!$('#ul'))return;
@@ -734,9 +782,9 @@ function usersU(){
  $('#ul').innerHTML=`<table class="stack"><thead><tr><th>Ім’я та прізвище</th><th>Телефон</th><th>Роль</th><th>Доступ</th><th></th></tr></thead><tbody>${ids.map(id=>`<tr><td><b>${esc(users[id].name)}</b></td><td style="white-space:nowrap">${esc(fmtPhone(id))}</td><td>${id===me||(users[id].role==='sa'&&role()!=='sa')?esc(ROLE[users[id].role]):`<select data-urole="${esc(id)}" aria-label="Роль">${Object.keys(ROLE).filter(r=>r!=='sa'||role()==='sa').map(r=>`<option value="${r}" ${users[id].role===r?'selected':''}>${ROLE[r]}</option>`).join('')}</select>`}</td><td>${accSum(id)}${id!==me&&(users[id].role!=='sa'||role()==='sa')?`<br><button class="btn ghost sm" style="margin-top:6px" data-uacc="${esc(id)}">Налаштувати доступ</button>`:''}</td><td>${id===me?'<span class="muted small">це ви</span>':users[id].role==='sa'&&role()!=='sa'?'':`<button class="btn ghost sm" data-udel="${esc(id)}">Видалити</button>`}</td></tr>`).join('')}</tbody></table>`;
 }
 function accSum(id){
- const a=accOf(id),u=users[id],ld=u.lead&&users[u.lead]?`<br><span class="small muted">Керівник: ${esc(users[u.lead].name)}</span>`:'';if(u.role==='sa')return '<span class="small"><b>Повний доступ</b></span>'+ld;
+ const a=accOf(id),u=users[id],ld=u.lead&&users[u.lead]?`<br><span class="small muted">Керівник: ${esc(users[u.lead].name)}</span>`:'';if(u.role==='sa')return '<span class="small"><b>Повний доступ</b></span>'+(mode==='db'&&u.hasPin===false?' <span class="chip unp" style="font-size:12px">PIN не задано</span>':'')+ld;
  const ms=MODS.filter(m=>m.id!=='admin'&&a.mods.includes(m.id)).map(m=>m.name);if(a.acts.includes('admin'))ms.push('Користувачі');
- return `<span class="small">${esc(ms.join(', ')||'Немає доступу')}</span>${u.access?' <span class="chip" style="font-size:12px">змінено</span>':''}${a.mods.includes('yard')?`<br><span class="small muted">Двір: ${esc(a.tabs.map(t=>YTABS[t]).join(', ')||'—')}</span>`:''}${ld}`;
+ return `<span class="small">${esc(ms.join(', ')||'Немає доступу')}</span>${u.access?' <span class="chip" style="font-size:12px">змінено</span>':''}${mode==='db'&&u.hasPin===false?' <span class="chip unp" style="font-size:12px">PIN не задано</span>':''}${a.mods.includes('yard')?`<br><span class="small muted">Двір: ${esc(a.tabs.map(t=>YTABS[t]).join(', ')||'—')}</span>`:''}${ld}`;
 }
 let accId=null,accD=null,accLead='';
 function openAcc(id){accId=id;accLead=users[id]?.lead||'';const a=accOf(id);accD={mods:[...a.mods],tabs:[...a.tabs],acts:[...a.acts]};openId=null;showNotes=false;renderAcc()}
@@ -748,6 +796,7 @@ function renderAcc(){
  <div class="accg"><h3>Модулі в меню</h3>${MODS.filter(m=>m.id!=='admin').map(m=>ck('mods',m.id,m.name,m.on?'':' <span class="muted small">(незабаром)</span>')).join('')}</div>
  <div class="accg" ${accD.mods.includes('yard')?'':'hidden'}><h3>Двір — розділи</h3>${TAB_ORDER.map(t=>ck('tabs',t,YTABS[t])).join('')}</div>
  <div class="accg"><h3>Що може робити</h3>${Object.keys(ACTS).map(a=>ck('acts',a,ACTS[a])).join('')}</div>
+ ${mode==='db'?`<div class="accg"><h3>PIN для входу</h3><div style="display:flex;gap:8px;flex-wrap:wrap"><input id="apin" inputmode="numeric" maxlength="6" placeholder="Новий PIN, 4–6 цифр" autocomplete="off" style="width:auto;flex:1"><button type="button" class="btn ghost" data-apin>Задати PIN</button></div></div>`:''}
  <div class="acts2"><button class="btn red" data-accsave>Зберегти доступ</button><button class="btn ghost" data-accreset>Типовий для ролі «${esc(ROLE[u.role]||'')}»</button></div><div class="err" id="accerr"></div>`;
  $('#modal').classList.add('on');
 }
@@ -1084,12 +1133,12 @@ function spawnNext(t){
 const OKT={'image/png':1,'image/jpeg':1,'image/webp':1,'image/gif':1,'application/pdf':1};
 async function tUpload(id,files){
  const t=tasks.find(x=>x.id===id);if(!t)return;
- if(!assets){toast('Додавати файли тут може лише власник або редактор');return}
+ if(!assets){toast('Файли недоступні в демо-режимі');return}
  const add=[];
  for(const f of files){
   const ty=OKT[f.type]?f.type:/\.pdf$/i.test(f.name)?'application/pdf':/\.jpe?g$/i.test(f.name)?'image/jpeg':/\.png$/i.test(f.name)?'image/png':'';
   if(!ty){toast(`${f.name}: можна лише фото (JPG, PNG, WEBP) або PDF`);continue}
-  if(f.size>20*1048576){toast(`${f.name}: файл більший за 20 МБ`);continue}
+  if(f.size>3*1048576){toast(`${f.name}: файл більший за 3 МБ — зменште фото`);continue}
   toast('Завантажую '+f.name+'…');
   try{const r=await assets.upload(f,{type:ty});add.push({id:r.id,name:f.name.slice(0,120),type:ty,size:r.sizeBytes||f.size,by:me,at:Date.now()})}
   catch(e){toast(e&&e.code==='quota_or_state'?'Сховище файлів заповнене':'Не вдалося завантажити '+f.name)}
@@ -1102,8 +1151,8 @@ async function tUpload(id,files){
 const okId=s=>/^[A-Za-z0-9_-]{8,64}$/.test(String(s||''));
 function filesHTML(t){
  const fl=(t.files||[]).filter(f=>okId(f.id));
- return `<h3 style="margin-top:18px">Файли і фото</h3><div class="files">${fl.map(f=>`<div class="file">${String(f.type).startsWith('image/')?`<a href="/_blob/${f.id}" target="_blank" rel="noopener"><img src="/_blob/${f.id}" alt="${esc(f.name)}" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('span'),{className:'small muted',textContent:'фото недоступне'}))"></a>`:`<a class="pdf" href="/_blob/${f.id}" target="_blank" rel="noopener">PDF</a>`}<span class="small" title="${esc(f.name)}">${esc(f.name)}</span>${f.by===me||tManage(t)?`<button class="btn ghost sm" data-fdel="${esc(t.id)}:${esc(f.id)}" aria-label="Прибрати файл">✕</button>`:''}</div>`).join('')||'<p class="small muted">Файлів немає.</p>'}</div>
- ${assets?`<label class="btn ghost sm upl">Додати фото або PDF<input type="file" id="tfile" data-tid="${esc(t.id)}" accept="image/png,image/jpeg,image/webp,application/pdf" multiple></label>`:'<p class="small muted">Додавати файли може лише власник або редактор цієї сторінки.</p>'}`;
+ return `<h3 style="margin-top:18px">Файли і фото</h3><div class="files">${fl.map(f=>`<div class="file">${String(f.type).startsWith('image/')?`<a href="/api/file?id=${f.id}" target="_blank" rel="noopener"><img src="/api/file?id=${f.id}" alt="${esc(f.name)}" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('span'),{className:'small muted',textContent:'фото недоступне'}))"></a>`:`<a class="pdf" href="/api/file?id=${f.id}" target="_blank" rel="noopener">PDF</a>`}<span class="small" title="${esc(f.name)}">${esc(f.name)}</span>${f.by===me||tManage(t)?`<button class="btn ghost sm" data-fdel="${esc(t.id)}:${esc(f.id)}" aria-label="Прибрати файл">✕</button>`:''}</div>`).join('')||'<p class="small muted">Файлів немає.</p>'}</div>
+ ${assets?`<label class="btn ghost sm upl">Додати фото або PDF<input type="file" id="tfile" data-tid="${esc(t.id)}" accept="image/png,image/jpeg,image/webp,application/pdf" multiple></label>`:'<p class="small muted">Файли недоступні в демо-режимі.</p>'}`;
 }
 
 /* ---------- картка запису ---------- */
@@ -1151,7 +1200,7 @@ document.addEventListener('click',e=>{
  if(d.day!==undefined){setDay(d.day==='0'?today():shift(day,+d.day));refresh();return}
  if(d.hub!==undefined){mod=null;built=null;fm=null;closeModal();refresh();return}
  if(d.mod){mod=d.mod;tab=null;built=null;refresh();return}
- if(d.out!==undefined){mod=null;me=null;ls.set('yard.me',null);built=null;closeModal();refresh();return}
+ if(d.out!==undefined){if(mode==='db'){api('/api/logout',{}).catch(()=>{});stopData();users={};usersReady=true}mod=null;me=null;ls.set('yard.me',null);built=null;closeModal();refresh();return}
  if(d.act){setStatus(d.id,d.act);return}
  if(d.open){openId=d.open;renderModal();return}
  if(d.close!==undefined){closeModal();return}
@@ -1188,6 +1237,8 @@ document.addEventListener('click',e=>{
  if(d.csv!==undefined){navigator.clipboard?.writeText(repCSV).then(()=>toast('Скопійовано — вставте в Excel або Google Таблиці'),()=>toast('Не вдалося скопіювати'));return}
  if(d.tnote){const x=d.tnote;closeModal();mod='tasks';built=null;tab='tmy';refresh();openT=x;renderTask();return}
  if(d.uacc){openAcc(d.uacc);return}
+ if(d.apin!==undefined){const v=$('#apin').value.trim(),id=accId;if(!/^\d{4,6}$/.test(v))return toast('PIN — від 4 до 6 цифр');run(()=>api('/api/pin',{target:id,pin:v}),'PIN задано — передайте його працівнику').then(ok=>{if(ok)$('#apin').value=''});return}
+ if(d.mypin!==undefined){openId=null;showNotes=false;showM=true;$('#sheet').innerHTML=`<div class="head" style="margin:0"><h2>Змінити мій PIN</h2><button class="btn ghost sm" data-close aria-label="Закрити">✕</button></div><form id="pf" class="fields" novalidate style="margin-top:14px"><div><label for="p-old">Поточний PIN</label><input id="p-old" type="password" inputmode="numeric" maxlength="6" autocomplete="current-password"></div><div><label for="p-new">Новий PIN (4–6 цифр)</label><input id="p-new" type="password" inputmode="numeric" maxlength="6" autocomplete="new-password"></div><button class="btn red">Зберегти</button><div class="err" id="perr"></div></form>`;$('#modal').classList.add('on');return}
  if(d.accreset!==undefined){const r=users[accId]?.role;accD=JSON.parse(JSON.stringify(DEFACC[r]||NOACC));renderAcc();return}
  if(d.accsave!==undefined){if(accD.mods.includes('yard')&&!accD.tabs.length){$('#accerr').textContent='Відкрийте хоча б один розділ Двору або приберіть модуль';return}const id=accId;run(()=>W.setU(id,{...users[id],lead:accLead,access:{mods:accD.mods,tabs:accD.tabs,acts:accD.acts}}),'Доступ збережено').then(ok=>{if(ok)closeModal()});return}
  if(d.udel){const id=d.udel;run(()=>W.delU(id),'Користувача видалено');return}
@@ -1228,9 +1279,10 @@ document.addEventListener('submit',e=>{
  else if(e.target.id==='bf')saveB(e);
  else if(e.target.id==='tf')saveT(e);
  else if(e.target.id==='uf2')saveUnp(e);
+ else if(e.target.id==='pf'){e.preventDefault();const o=$('#p-old').value.trim(),n=$('#p-new').value.trim();if(!/^\d{4,6}$/.test(n))return $('#perr').textContent='Новий PIN — від 4 до 6 цифр';api('/api/pin',{old:o,pin:n}).then(()=>{closeModal();toast('PIN змінено')},x=>{$('#perr').textContent=x.message})}
  else if(e.target.id==='uf'){e.preventDefault();const id=normPhone($('#up').value),fn=$('#un').value.trim(),lnm=$('#ul2').value.trim(),n=(fn+' '+lnm).trim(),err=$('#uerr');
-  if(!id)return err.textContent='Невірний номер';if(!fn)return err.textContent='Вкажіть ім’я';if(!lnm)return err.textContent='Вкажіть прізвище';if(users[id])return err.textContent='Такий номер уже є';
-  err.textContent='';run(()=>W.setU(id,{name:n,firstName:fn,lastName:lnm,role:$('#ur').value,createdAt:Date.now()}),'Користувача додано').then(ok=>{if(ok){$('#up').value='+380 ';$('#un').value='';$('#ul2').value=''}})}
+  if(!id)return err.textContent='Невірний номер';if(!fn)return err.textContent='Вкажіть ім’я';if(!lnm)return err.textContent='Вкажіть прізвище';if(users[id])return err.textContent='Такий номер уже є';const upin=$('#upin').value.trim();if(mode==='db'&&!/^\d{4,6}$/.test(upin))return err.textContent='Задайте PIN — від 4 до 6 цифр';
+  err.textContent='';run(async()=>{await W.setU(id,{name:n,firstName:fn,lastName:lnm,role:$('#ur').value,createdAt:Date.now()});if(mode==='db')await api('/api/pin',{target:id,pin:upin})},'Користувача додано, PIN задано').then(ok=>{if(ok){$('#up').value='+380 ';$('#un').value='';$('#ul2').value='';$('#upin').value=''}})}
 });
 function thmLbl(){const dk=document.documentElement.dataset.ui==='dark';document.querySelectorAll('[data-thm]').forEach(b=>{b.innerHTML=dk?'☀<span class="lbl"> Світла тема</span>':'☾<span class="lbl"> Темна тема</span>';b.setAttribute('aria-label',dk?'Світла тема':'Темна тема')})}
 new MutationObserver(thmLbl).observe(document.getElementById('app'),{childList:true});
