@@ -37,6 +37,8 @@ class Col {
     else if (o.upsert) this.m.set(f._id, { ...d, _id: f._id });
   }
   async updateOne(f, u) { const ex = this.find(f).docs[0]; if (ex) Object.assign(ex, clone(u.$set)); }
+  async deleteMany(f) { for (const d of this.find(f).docs) this.m.delete(d._id); }
+  async insertMany(a) { for (const d of a) await this.insertOne(clone(d)); }
   async deleteOne(f) { const ex = this.find(f).docs[0]; if (ex) this.m.delete(ex._id); }
 }
 export function fakeDb() { const cols = {}; return { collection: n => (cols[n] ||= new Col()), _cols: cols }; }

@@ -1,4 +1,5 @@
 import { handle, sendJson, body, currentUser, httpError, parsePath, cleanData, subsDeep } from './_lib.js';
+import { tgNotifyNote } from './_jobs.js';
 // Запис: set (замінити документ), update (оновити поля), delete. Права перевіряються тут, на сервері.
 const deny = m => { throw httpError(403, m || 'Немає права на цю дію'); };
 export default handle(async (req, res) => {
@@ -19,8 +20,8 @@ export default handle(async (req, res) => {
       if (ex?.role === 'sa' && me.u.role !== 'sa') deny('Головного адміна змінює лише головний адмін');
       if (after?.role === 'sa' && me.u.role !== 'sa') deny('Роль головного адміна призначає лише головний адмін');
       if (op === 'delete' && id === me.id) deny('Не можна видалити себе');
-      if (data) { delete data.pinHash; delete data.pinSalt; delete data.hasPin; }
-      if (op === 'set' && ex) data = { ...data, ...(ex.pinHash ? { pinHash: ex.pinHash, pinSalt: ex.pinSalt } : {}) };
+      if (data) for (const k of ['pinHash', 'pinSalt', 'hasPin', 'tg', 'tgOn']) delete data[k];
+      if (op === 'set' && ex) data = { ...data, ...(ex.pinHash ? { pinHash: ex.pinHash, pinSalt: ex.pinSalt } : {}), ...(ex.tg ? { tg: ex.tg } : {}) };
       break;
     }
     case 'config': case 'blocks':
@@ -58,7 +59,10 @@ export default handle(async (req, res) => {
   }
 
   if (op === 'delete') await col.deleteOne({ _id: id });
-  else if (op === 'set') await col.replaceOne({ _id: id }, data, { upsert: true });
+  else if (op === 'set') {
+    await col.replaceOne({ _id: id }, data, { upsert: true });
+    if (c === 'notes' && !ex) await tgNotifyNote(me.db, data).catch(e => console.error('tg note', e.message));
+  }
   else {
     if (!ex) throw httpError(404, 'Запис не знайдено');
     if (Object.keys(data).length) await col.updateOne({ _id: id }, { $set: data });

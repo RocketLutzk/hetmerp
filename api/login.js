@@ -1,4 +1,5 @@
 import { handle, sendJson, body, getDb, httpError, normPhone, validPin, checkPin, hashPin, setSession, safeUser } from './_lib.js';
+import { tgOn } from './_tg.js';
 // Вхід за номером телефону і PIN. Після 5 невдалих спроб номер блокується на 10 хвилин.
 export default handle(async (req, res) => {
   if (req.method !== 'POST') throw httpError(405, 'Лише POST');
@@ -14,7 +15,7 @@ export default handle(async (req, res) => {
     const [fn, ...ln] = nm.split(/\s+/);
     await users.insertOne({ _id: id, name: nm, firstName: fn, lastName: ln.join(' '), role: 'sa', createdAt: Date.now(), ...hashPin(pin) });
     setSession(res, id);
-    return sendJson(res, 200, { user: { id, ...safeUser(await users.findOne({ _id: id })) } });
+    return sendJson(res, 200, { user: { id, ...safeUser(await users.findOne({ _id: id })) }, tg: tgOn() });
   }
   const a = await att.findOne({ _id: id });
   if (a?.until > Date.now()) throw httpError(429, `Забагато спроб. Спробуйте через ${Math.ceil((a.until - Date.now()) / 60000)} хв`);
@@ -28,5 +29,5 @@ export default handle(async (req, res) => {
   }
   if (a) await att.deleteOne({ _id: id });
   setSession(res, id);
-  sendJson(res, 200, { user: { id, ...safeUser(u) } });
+  sendJson(res, 200, { user: { id, ...safeUser(u) }, tg: tgOn() });
 });

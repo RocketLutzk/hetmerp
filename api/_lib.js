@@ -80,7 +80,7 @@ export function normPhone(v) {
   if (d.length === 9) d = '380' + d; else if (d.length === 10 && d[0] === '0') d = '38' + d;
   return /^380\d{9}$/.test(d) ? d : null;
 }
-export const safeUser = u => { if (!u) return u; const { pinHash, pinSalt, ...rest } = u; return { ...rest, hasPin: !!pinHash }; };
+export const safeUser = u => { if (!u) return u; const { pinHash, pinSalt, tg, ...rest } = u; return { ...rest, hasPin: !!pinHash, tgOn: !!tg }; };
 
 /* ---------- права (так само, як у додатку) ---------- */
 const MODIDS = ['yard', 'tasks', 'stock', 'prod', 'sales', 'buy', 'fin', 'hr'];

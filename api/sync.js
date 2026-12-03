@@ -1,4 +1,5 @@
 import { handle, sendJson, body, currentUser, httpError, COLS, ID_RE, safeUser, subsDeep } from './_lib.js';
+import { sweepReminders } from './_jobs.js';
 // Пакетне читання: сторінка раз на кілька секунд питає всі свої списки одним запитом.
 // Сервер віддає лише те, що цьому користувачу дозволено бачити.
 const FIELD = /^[A-Za-z0-9_]{1,40}$/;
@@ -39,5 +40,7 @@ export default handle(async (req, res) => {
     }
     out.push({ docs: docs.map(({ _id, ...d }) => ({ id: _id, data: d })) });
   }
+  // нагадування про терміни перевіряються мимохідь, не частіше ніж раз на 15 хвилин
+  await sweepReminders(me.db).catch(e => console.error('sweep', e.message));
   sendJson(res, 200, { results: out, now: Date.now() });
 });
